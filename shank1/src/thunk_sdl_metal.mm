@@ -37,6 +37,7 @@ struct SDL_GameController;
 int SDL_Init(uint32_t flags);
 uint32_t SDL_WasInit(uint32_t flags);
 void SDL_Quit(void);
+void SDL_QuitSubSystem(uint32_t flags);
 const char* SDL_GetError(void);
 uint32_t SDL_GetTicks(void);
 void SDL_Delay(uint32_t ms);
@@ -665,7 +666,11 @@ void RegisterSdlAndMetalThunks(CpuRuntime& rt) {
         ctx.ReturnU32(SDL_WasInit(ctx.ArgU32(0)));
     });
     rt.RegisterThunk("_SDL_Quit", [](ThunkContext&) {
-        SDL_Quit();
+        // Quit audio and video cleanly, skipping SDL_INIT_JOYSTICK / GAMECONTROLLER
+        // teardown to avoid a macOS 27 Rosetta 2 SIGILL crash in DARWIN_JoystickQuit ->
+        // IOHIDManagerUnscheduleFromRunLoop ("CF objects must have a non-zero isa").
+        // The OS reclaims HID handles immediately on process exit.
+        SDL_QuitSubSystem(0x00000030u); // SDL_INIT_AUDIO | SDL_INIT_VIDEO
     });
     rt.RegisterThunk("_SDL_GetError", [](ThunkContext& ctx) {
         const char* s = SDL_GetError();
