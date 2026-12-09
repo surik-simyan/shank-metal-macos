@@ -8,6 +8,11 @@
 #include <cstdio>
 #include <cstring>
 #include <stdint.h>
+#include <dlfcn.h>
+#include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <unistd.h>
 
 extern "C" {
 
@@ -27,10 +32,6 @@ static constexpr uint32_t kSDL_MOUSEMOTION     = 0x400u;
 static constexpr uint32_t kSDL_MOUSEBUTTONDOWN = 0x401u;
 static constexpr uint32_t kSDL_MOUSEBUTTONUP   = 0x402u;
 
-// SDL2 GameController axes
-static constexpr int kSDL_CONTROLLER_AXIS_LEFTY  = 1;
-static constexpr int kSDL_CONTROLLER_AXIS_RIGHTY = 3;
-
 SDL_Window* SDL_CreateWindow(const char* title, int x, int y, int w, int h, uint32_t flags);
 void SDL_SetWindowSize(SDL_Window* window, int w, int h);
 void SDL_GetWindowSize(SDL_Window* window, int* w, int* h);
@@ -41,7 +42,6 @@ int SDL_GL_SetSwapInterval(int interval);
 void SDL_GL_SwapWindow(SDL_Window* window);
 void* SDL_GL_GetProcAddress(const char* proc);
 int SDL_PollEvent(void* event);
-int16_t SDL_GameControllerGetAxis(void* gamecontroller, int axis);
 SDL_MetalView SDL_Metal_CreateView(SDL_Window* window);
 void* SDL_Metal_GetLayer(SDL_MetalView view);
 void SDL_Metal_GetDrawableSize(SDL_Window* window, int* w, int* h);
@@ -159,17 +159,52 @@ static int hook_SDL_PollEvent(void* event) {
     return rc;
 }
 
-static int16_t hook_SDL_GameControllerGetAxis(void* gamecontroller, int axis) {
-    int16_t v = SDL_GameControllerGetAxis(gamecontroller, axis);
-    if (axis == kSDL_CONTROLLER_AXIS_LEFTY || axis == kSDL_CONTROLLER_AXIS_RIGHTY) {
-        // Klei's 64-bit macOS SDLController stores raw SDL_GameControllerGetAxis
-        // values into an XINPUT_GAMEPAD struct without inverting Y.
-        // SDL2 uses -32768 = UP / +32767 = DOWN, while XInput expects +32767 = UP / -32768 = DOWN.
-        int32_t inv = -static_cast<int32_t>(v);
-        if (inv > 32767) inv = 32767;
-        return static_cast<int16_t>(inv);
+__attribute__((constructor))
+static void PatchShank2ControllerYAxis(void) {
+    // Klei's 64-bit macOS SDLController::ProcessInput already uses SDL2 Y polarity
+    // (-32768 = UP, +32767 = DOWN) for menu events, but SDLController::GetValue
+    // (used for in-game analog aiming/movement) forgot to flip sThumbLY (case 1)
+    // and sThumbRY (case 3). Fix those two branch opcodes in memory only.
+    void* sym = dlsym(RTLD_MAIN_ONLY,
+                      "_ZNK5Input13SDLController8GetValueEPKNS_16ControllerButtonERKNS0_12XINPUT_STATEE");
+    if (!sym) return;
+
+    uint8_t* p = static_cast<uint8_t*>(sym);
+    static const uint8_t kCase1Load[4] = {0x0f, 0xbf, 0x4a, 0x06}; // movswl 0x6(%rdx), %ecx
+    static const uint8_t kCase1Cmp[5]  = {0x83, 0xf8, 0x01, 0x75, 0x34}; // cmpl $1, %eax; jne +0x34
+    static const uint8_t kCase3Load[4] = {0x0f, 0xbf, 0x4a, 0x0a}; // movswl 0xa(%rdx), %ecx
+    static const uint8_t kCase3Cmp[5]  = {0x83, 0xf8, 0x01, 0x74, 0x07}; // cmpl $1, %eax; je +0x07
+
+    if (std::memcmp(p + 0x67, kCase1Load, 4) != 0 ||
+        std::memcmp(p + 0x7a, kCase1Cmp,  5) != 0 ||
+        std::memcmp(p + 0x9b, kCase3Load, 4) != 0 ||
+        std::memcmp(p + 0xae, kCase3Cmp,  5) != 0) {
+        return;
     }
-    return v;
+
+    uintptr_t pageSize = static_cast<uintptr_t>(getpagesize());
+    mach_vm_address_t pageStart = reinterpret_cast<uintptr_t>(p + 0x67) & ~(pageSize - 1);
+    mach_vm_address_t pageEnd = (reinterpret_cast<uintptr_t>(p + 0xb4) + pageSize - 1) & ~(pageSize - 1);
+    mach_vm_size_t patchLen = pageEnd - pageStart;
+
+    kern_return_t kr = mach_vm_protect(mach_task_self(), pageStart, patchLen, FALSE,
+                                       VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "[Shank2Metal] Warning: mach_vm_protect(RW) failed for GetValue patch: %d\n", kr);
+        return;
+    }
+
+    p[0x7d] = 0x74; // case 1 (sThumbLY): jne +0x34 -> je +0x34 (negate when dir == 1 / UP)
+    p[0xb1] = 0x75; // case 3 (sThumbRY): je +0x07  -> jne +0x07 (negate when dir == 1 / UP)
+
+    sys_icache_invalidate(p + 0x67, 0x50);
+    kr = mach_vm_protect(mach_task_self(), pageStart, patchLen, FALSE,
+                         VM_PROT_READ | VM_PROT_EXECUTE);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "[Shank2Metal] Warning: mach_vm_protect(RX) failed for GetValue patch: %d\n", kr);
+        return;
+    }
+    fprintf(stderr, "[Shank2Metal] Patched SDLController::GetValue Y-axis polarity (in-memory)\n");
 }
 
 static int hook_SDL_GL_SetAttribute(int attr, int value) {
@@ -220,7 +255,6 @@ DYLD_INTERPOSE(hook_SDL_CreateWindow, SDL_CreateWindow)
 DYLD_INTERPOSE(hook_SDL_SetWindowSize, SDL_SetWindowSize)
 DYLD_INTERPOSE(hook_SDL_SetWindowFullscreen, SDL_SetWindowFullscreen)
 DYLD_INTERPOSE(hook_SDL_PollEvent, SDL_PollEvent)
-DYLD_INTERPOSE(hook_SDL_GameControllerGetAxis, SDL_GameControllerGetAxis)
 DYLD_INTERPOSE(hook_SDL_GL_SetAttribute, SDL_GL_SetAttribute)
 DYLD_INTERPOSE(hook_SDL_GL_CreateContext, SDL_GL_CreateContext)
 DYLD_INTERPOSE(hook_SDL_GL_SetSwapInterval, SDL_GL_SetSwapInterval)
