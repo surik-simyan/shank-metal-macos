@@ -2,7 +2,7 @@
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
-if [[ "${1:-}" == *"/shank2.app"* ]] || [[ "${1:-}" == *"/Shank 2.app"* ]]; then
+if [[ "${1:-}" == *"/shank2.app"* ]] || [[ "${1:-}" == *"/Shank2.app"* ]] || [[ "${1:-}" == *"/Shank 2.app"* ]]; then
     shift
 fi
 

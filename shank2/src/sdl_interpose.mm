@@ -27,6 +27,10 @@ static constexpr uint32_t kSDL_MOUSEMOTION     = 0x400u;
 static constexpr uint32_t kSDL_MOUSEBUTTONDOWN = 0x401u;
 static constexpr uint32_t kSDL_MOUSEBUTTONUP   = 0x402u;
 
+// SDL2 GameController axes
+static constexpr int kSDL_CONTROLLER_AXIS_LEFTY  = 1;
+static constexpr int kSDL_CONTROLLER_AXIS_RIGHTY = 3;
+
 SDL_Window* SDL_CreateWindow(const char* title, int x, int y, int w, int h, uint32_t flags);
 void SDL_SetWindowSize(SDL_Window* window, int w, int h);
 void SDL_GetWindowSize(SDL_Window* window, int* w, int* h);
@@ -37,6 +41,7 @@ int SDL_GL_SetSwapInterval(int interval);
 void SDL_GL_SwapWindow(SDL_Window* window);
 void* SDL_GL_GetProcAddress(const char* proc);
 int SDL_PollEvent(void* event);
+int16_t SDL_GameControllerGetAxis(void* gamecontroller, int axis);
 SDL_MetalView SDL_Metal_CreateView(SDL_Window* window);
 void* SDL_Metal_GetLayer(SDL_MetalView view);
 void SDL_Metal_GetDrawableSize(SDL_Window* window, int* w, int* h);
@@ -154,6 +159,19 @@ static int hook_SDL_PollEvent(void* event) {
     return rc;
 }
 
+static int16_t hook_SDL_GameControllerGetAxis(void* gamecontroller, int axis) {
+    int16_t v = SDL_GameControllerGetAxis(gamecontroller, axis);
+    if (axis == kSDL_CONTROLLER_AXIS_LEFTY || axis == kSDL_CONTROLLER_AXIS_RIGHTY) {
+        // Klei's 64-bit macOS SDLController stores raw SDL_GameControllerGetAxis
+        // values into an XINPUT_GAMEPAD struct without inverting Y.
+        // SDL2 uses -32768 = UP / +32767 = DOWN, while XInput expects +32767 = UP / -32768 = DOWN.
+        int32_t inv = -static_cast<int32_t>(v);
+        if (inv > 32767) inv = 32767;
+        return static_cast<int16_t>(inv);
+    }
+    return v;
+}
+
 static int hook_SDL_GL_SetAttribute(int attr, int value) {
     (void)attr;
     (void)value;
@@ -202,6 +220,7 @@ DYLD_INTERPOSE(hook_SDL_CreateWindow, SDL_CreateWindow)
 DYLD_INTERPOSE(hook_SDL_SetWindowSize, SDL_SetWindowSize)
 DYLD_INTERPOSE(hook_SDL_SetWindowFullscreen, SDL_SetWindowFullscreen)
 DYLD_INTERPOSE(hook_SDL_PollEvent, SDL_PollEvent)
+DYLD_INTERPOSE(hook_SDL_GameControllerGetAxis, SDL_GameControllerGetAxis)
 DYLD_INTERPOSE(hook_SDL_GL_SetAttribute, SDL_GL_SetAttribute)
 DYLD_INTERPOSE(hook_SDL_GL_CreateContext, SDL_GL_CreateContext)
 DYLD_INTERPOSE(hook_SDL_GL_SetSwapInterval, SDL_GL_SetSwapInterval)
